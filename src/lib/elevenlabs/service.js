@@ -575,12 +575,13 @@ async function candidateAccounts(explicitId, cfg) {
   const enabled = (await allConnections()).filter((c) => c.isActive);
   if (!enabled.length) throw new ElevenRequestError("Belum ada akun ElevenLabs aktif. Tambahkan API key di tab Accounts.", 400, "no_account");
   const active = enabled.find((c) => c.id === cfg.activeAccountId) || enabled[0];
-  if (cfg.rotationStrategy === "active_only") return [active];
   if (cfg.rotationStrategy === "round_robin") {
     const start = roundRobinCursor++ % enabled.length;
     return [...enabled.slice(start), ...enabled.slice(0, start)];
   }
-  // Fallback: the active account, then the ones after it in list order, wrapping around.
+  // Fallback and active_only: the active account, then the ones after it in list order,
+  // wrapping around. active_only only moves past the active one when it is out of credit
+  // (see generateElevenSpeech), so a drained account never strands the request.
   const idx = enabled.indexOf(active);
   return [...enabled.slice(idx), ...enabled.slice(0, idx)];
 }
@@ -600,12 +601,20 @@ async function recordQuotaExceeded(conn, message) {
   const limitMatch = /quota of\s+(\d+)/i.exec(String(message || ""));
   const limit = prev?.characterLimit || (limitMatch ? Number(limitMatch[1]) : 0);
   if (!limit) return;
+  // Carrying a reset time that already passed would make every later request skip
+  // this account, even after the period rolled over. The subscription endpoint is
+  // free, so ask it for the current one when the stored one is dead.
+  let reset = prev?.nextResetUnix ?? null;
+  if (!reset || reset * 1000 <= Date.now()) {
+    const sub = await fetchSubscription(conn.apiKey).catch(() => null);
+    if (sub?.ok) reset = sub.data.nextResetUnix ?? null;
+  }
   await insertElevenCreditSnapshot({
     connectionId: conn.id,
     tier: prev?.tier || null,
     characterLimit: limit,
     characterCount: Math.max(0, limit - remaining),
-    nextResetUnix: prev?.nextResetUnix ?? null,
+    nextResetUnix: reset,
   });
 }
 
@@ -662,10 +671,15 @@ export async function generateElevenSpeech(input = {}) {
   }
   const libraryOwnerId = input.libraryOwnerId ? String(input.libraryOwnerId).replace(/[^A-Za-z0-9]/g, "").slice(0, 100) : "";
   if (input.seed !== undefined && input.seed !== "" && Number.isInteger(Number(input.seed))) payload.seed = Number(input.seed);
+  // active_only: rotate only when the account cannot pay; any other account problem stops at it.
+  const creditOnlyRotation = !input.accountId && cfg.rotationStrategy === "active_only";
 
+  const nowUnix = Math.floor(Date.now() / 1000);
   for (const conn of candidates) {
     const snap = await getLatestElevenCreditSnapshot(conn.id);
-    if (snap && snap.remaining - estimate < cfg.minRemainingCredits && candidates.length > 1) {
+    // A balance read in a finished billing period says nothing about the current one.
+    const snapCurrent = Boolean(snap) && (!snap.nextResetUnix || snap.nextResetUnix > nowUnix);
+    if (snapCurrent && snap.remaining - estimate < cfg.minRemainingCredits && candidates.length > 1) {
       attempts.push(`${conn.name}: sisa ${snap.remaining} credit, butuh ±${estimate}`);
       quotaSkips += 1;
       continue;
@@ -674,12 +688,14 @@ export async function generateElevenSpeech(input = {}) {
       if (snap?.tier === "free") {
         attempts.push(`${conn.name}: akun free tidak bisa memakai voice dari Voice Library lewat API`);
         requestErrorStatus = 402;
+        if (creditOnlyRotation) break;
         continue;
       }
       try {
         await ensureVoiceInAccount(conn, voiceId, libraryOwnerId, input.voiceName);
       } catch (e) {
         attempts.push(e.message);
+        if (creditOnlyRotation) break;
         continue;
       }
     }
@@ -695,6 +711,7 @@ export async function generateElevenSpeech(input = {}) {
       });
     } catch (e) {
       attempts.push(`${conn.name}: ${e.message}`);
+      if (creditOnlyRotation) break;
       continue;
     }
     if (!res.ok) {
@@ -702,15 +719,18 @@ export async function generateElevenSpeech(input = {}) {
       if (err.status === "paid_plan_required") {
         attempts.push(`${conn.name}: voice ini butuh paket berbayar (akun free tidak bisa memakai voice Voice Library lewat API)`);
         requestErrorStatus = 402;
+        if (creditOnlyRotation) break;
         continue;
       }
       attempts.push(`${conn.name}: ${err.message}`);
-      if (isQuotaError(res.status, err.status)) {
+      const quota = isQuotaError(res.status, err.status);
+      if (quota) {
         await recordQuotaExceeded(conn, err.message).catch(() => {});
         quotaSkips += 1;
       }
       if (isAccountError(res.status, err.status)) {
         await setAccountMeta(conn, { elevenLastError: err.message }).catch(() => {});
+        if (creditOnlyRotation && !quota) break;
         continue;
       }
       // Request problem (bad voice, bad text): another key won't help, and it is not the account's fault.
@@ -721,6 +741,7 @@ export async function generateElevenSpeech(input = {}) {
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.byteLength < 512) {
       attempts.push(`${conn.name}: audio kosong (${buf.byteLength} bytes)`);
+      if (creditOnlyRotation) break;
       continue;
     }
     const id = uuidv4();
@@ -751,8 +772,10 @@ export async function generateElevenSpeech(input = {}) {
     await setAccountMeta(conn, { elevenLastError: null }).catch(() => {});
     await recordElevenSpend(conn.id, job.characterCost).catch(() => {});
     let switchedTo = null;
-    const servedByOther = !input.accountId && cfg.rotationStrategy === "fallback" && conn.id !== candidates[0]?.id;
-    if (servedByOther && cfg.autoSwitchActive && quotaSkips > 0) {
+    const servedByOther = !input.accountId && cfg.rotationStrategy !== "round_robin" && conn.id !== candidates[0]?.id;
+    // active_only always hands "active" to the account that paid, or every request would start on the drained one.
+    const switchActive = cfg.rotationStrategy === "active_only" || cfg.autoSwitchActive;
+    if (servedByOther && switchActive && quotaSkips > 0) {
       await saveElevenConfig({ activeAccountId: conn.id });
       switchedTo = { id: conn.id, name: conn.name };
     }
@@ -760,8 +783,11 @@ export async function generateElevenSpeech(input = {}) {
   }
 
   const allOut = quotaSkips > 0 && quotaSkips === candidates.length;
+  const outPrefix = input.accountId
+    ? `Credit akun ini habis untuk request ini (±${estimate} credit); account_id dipaksa, jadi tidak dirotasi ke akun lain.`
+    : `Credit semua akun habis untuk request ini (±${estimate} credit).`;
   const message = allOut
-    ? `Credit semua akun habis untuk request ini (±${estimate} credit). ${attempts.join(" · ")}`
+    ? `${outPrefix} ${attempts.join(" · ")}`
     : attempts.length
       ? attempts.join(" · ")
       : "Tidak ada akun yang bisa dipakai";
