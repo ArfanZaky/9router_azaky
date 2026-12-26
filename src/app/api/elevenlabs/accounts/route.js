@@ -39,6 +39,23 @@ export async function POST(request) {
     if (action === "refresh_all") {
       return NextResponse.json({ ok: true, results: await refreshAllElevenCredits() });
     }
+    if (action === "delete_many") {
+      const ids = Array.isArray(body.ids)
+        ? [...new Set(body.ids.map((value) => String(value || "").trim()).filter(Boolean))]
+        : [];
+      if (!ids.length) return NextResponse.json({ error: "ids akun wajib diisi" }, { status: 400 });
+      const deleted = [];
+      const failed = [];
+      for (const target of ids) {
+        try {
+          await deleteElevenAccount(target);
+          deleted.push(target);
+        } catch (error) {
+          failed.push({ id: target, error: String(error?.message || error) });
+        }
+      }
+      return NextResponse.json({ ok: failed.length === 0, deleted, failed });
+    }
     if (!id) return NextResponse.json({ error: "id akun wajib diisi" }, { status: 400 });
 
     if (action === "use") {

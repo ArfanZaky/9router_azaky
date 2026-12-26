@@ -6,8 +6,8 @@ import { formatDate, formatNumber, formatReset } from "./format";
 import ImportExportCard from "./ImportExportCard";
 
 const STRATEGIES = [
-  { value: "active_only", label: "Hanya akun aktif" },
-  { value: "fallback", label: "Fallback: akun aktif dulu, habis → lanjut ke akun berikutnya" },
+  { value: "active_only", label: "Akun aktif: pindah ke akun berikutnya hanya kalau credit habis" },
+  { value: "fallback", label: "Fallback: akun aktif dulu; credit habis atau akun error (key salah, limit) → lanjut ke akun berikutnya" },
   { value: "round_robin", label: "Round robin: bergiliran antar akun" },
 ];
 
@@ -17,9 +17,28 @@ export default function AccountsPanel({ accountsData, onReload }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingDelete, setPendingDelete] = useState(null);
+  const [selected, setSelected] = useState([]);
+  const [pendingBulkDelete, setPendingBulkDelete] = useState(false);
 
   const accounts = accountsData?.accounts || [];
   const strategy = accountsData?.rotationStrategy || "active_only";
+
+  // Selection is derived from the live list, so rows deleted elsewhere never linger.
+  const selectedIds = selected.filter((id) => accounts.some((a) => a.id === id));
+  const allSelected = accounts.length > 0 && selectedIds.length === accounts.length;
+
+  function toggleSelect(id, checked) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return [...next];
+    });
+  }
+
+  function toggleSelectAll(checked) {
+    setSelected(checked ? accounts.map((a) => a.id) : []);
+  }
 
   async function post(payload, key, successText) {
     setError("");
@@ -98,6 +117,37 @@ export default function AccountsPanel({ accountsData, onReload }) {
       setError(String(e.message || e));
     } finally {
       setBusyKey("");
+    }
+  }
+
+  async function deleteSelected() {
+    if (!selectedIds.length) return;
+    setError("");
+    setNotice("");
+    setBusyKey("delete_many");
+    try {
+      const res = await fetch("/api/elevenlabs/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_many", ids: selectedIds }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || "Gagal menghapus akun");
+      const deletedCount = Array.isArray(body.deleted) ? body.deleted.length : 0;
+      const failed = Array.isArray(body.failed) ? body.failed : [];
+      if (failed.length) {
+        setError(`${deletedCount} akun dihapus, ${failed.length} gagal: ${failed.map((f) => f.error).join("; ")}`);
+        setSelected(failed.map((f) => f.id));
+      } else {
+        setNotice(`${deletedCount} akun dihapus`);
+        setSelected([]);
+      }
+      await onReload();
+    } catch (e) {
+      setError(String(e.message || e));
+    } finally {
+      setBusyKey("");
+      setPendingBulkDelete(false);
     }
   }
 
@@ -181,6 +231,41 @@ export default function AccountsPanel({ accountsData, onReload }) {
           ) : null}
         </div>
 
+        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border px-3 py-2">
+          <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-text-main">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={(e) => toggleSelectAll(e.target.checked)}
+              disabled={Boolean(busyKey) || !accounts.length}
+              aria-label="Pilih semua akun"
+              className="size-4 rounded border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-500 disabled:opacity-50"
+            />
+            <span>Pilih semua</span>
+          </label>
+          <span className="text-xs text-text-muted" aria-live="polite">
+            {selectedIds.length} akun dipilih
+          </span>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button
+              variant="danger"
+              size="md"
+              className="h-11"
+              icon="delete"
+              loading={busyKey === "delete_many"}
+              disabled={!selectedIds.length || Boolean(busyKey)}
+              onClick={() => setPendingBulkDelete(true)}
+            >
+              Hapus terpilih
+            </Button>
+            {selectedIds.length ? (
+              <Button variant="ghost" size="md" className="h-11" disabled={Boolean(busyKey)} onClick={() => setSelected([])}>
+                Batal pilih
+              </Button>
+            ) : null}
+          </div>
+        </div>
+
         <div className="space-y-3">
           {accounts.length === 0 ? <p className="text-sm text-text-muted">Belum ada akun.</p> : null}
           {accounts.map((a, index) => {
@@ -189,6 +274,16 @@ export default function AccountsPanel({ accountsData, onReload }) {
             return (
               <div key={a.id} className="rounded-lg border border-border p-3">
                 <div className="flex flex-wrap items-center gap-2">
+                  <label className="-ml-1 flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg hover:bg-surface-2">
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.includes(a.id)}
+                      onChange={(e) => toggleSelect(a.id, e.target.checked)}
+                      disabled={Boolean(busyKey)}
+                      aria-label={`Pilih ${a.name}`}
+                      className="size-4 rounded border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-500 disabled:opacity-50"
+                    />
+                  </label>
                   <span className="inline-flex size-6 items-center justify-center rounded-full bg-surface-2 text-xs font-semibold tabular-nums text-text-muted">
                     {index + 1}
                   </span>
@@ -283,6 +378,17 @@ export default function AccountsPanel({ accountsData, onReload }) {
         confirmText="Hapus"
         cancelText="Batal"
         loading={busyKey.startsWith("delete:")}
+      />
+
+      <ConfirmModal
+        isOpen={pendingBulkDelete}
+        onClose={() => setPendingBulkDelete(false)}
+        onConfirm={deleteSelected}
+        title={`Hapus ${selectedIds.length} akun ElevenLabs?`}
+        message={`${selectedIds.length} API key akan dihapus dari 9router, termasuk dari provider ElevenLabs di gateway. Key di ElevenLabs sendiri tidak dicabut.`}
+        confirmText="Hapus semua"
+        cancelText="Batal"
+        loading={busyKey === "delete_many"}
       />
     </div>
   );
