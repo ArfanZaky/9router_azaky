@@ -617,7 +617,7 @@ async function runJob(job) {
   let name = job.accountName;
   for (let i = 0; i < 5; i += 1) {
     try {
-      saved = await addElevenAccount({ name, apiKey: job.secret, setActive: job.setActive });
+      saved = await addElevenAccount({ name, apiKey: job.secret, email: job.email, setActive: job.setActive });
       break;
     } catch (e) {
       if (e.status === 409 && /Nama/.test(e.message)) {

@@ -3,14 +3,17 @@
 import { useRef, useState } from "react";
 import { Badge, Button, Card, ConfirmModal } from "@/shared/components";
 
-const STATUS_VARIANT = { imported: "success", skipped: "default", failed: "error", invalid: "error" };
-const STATUS_LABEL = { imported: "Masuk", skipped: "Dilewati", failed: "Gagal", invalid: "Tidak valid" };
+const STATUS_VARIANT = { imported: "success", session: "info", skipped: "default", failed: "error", invalid: "error" };
+const STATUS_LABEL = { imported: "Masuk", session: "Sesi", skipped: "Dilewati", failed: "Gagal", invalid: "Tidak valid" };
+// A JSON export with sessions is roughly 60 KB per account, so the old 512 KB cap is gone.
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 const textareaClass =
   "w-full min-h-[120px] resize-y rounded-[10px] border border-transparent bg-surface-2 px-3 py-2.5 font-mono text-[16px] text-text-main placeholder-text-muted/70 focus:border-brand-500/40 focus:outline-none focus:ring-2 focus:ring-brand-500/30 sm:text-xs";
 
 export default function ImportExportCard({ accountCount, onReload }) {
   const [exportFormat, setExportFormat] = useState(null);
+  const [withSession, setWithSession] = useState(true);
   const [data, setData] = useState("");
   const [fileName, setFileName] = useState("");
   const [importing, setImporting] = useState(false);
@@ -22,7 +25,8 @@ export default function ImportExportCard({ accountCount, onReload }) {
     setExportFormat(null);
     setError("");
     try {
-      const res = await fetch(`/api/elevenlabs/accounts/export?format=${format}`, { cache: "no-store" });
+      const query = format === "json" ? `?format=json&sessions=${withSession ? 1 : 0}` : "?format=txt";
+      const res = await fetch(`/api/elevenlabs/accounts/export${query}`, { cache: "no-store" });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || "Export gagal");
@@ -43,8 +47,8 @@ export default function ImportExportCard({ accountCount, onReload }) {
   async function pickFile(e) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 512 * 1024) {
-      setError("File terlalu besar (maks 512 KB)");
+    if (file.size > MAX_FILE_BYTES) {
+      setError("File terlalu besar (maks 64 MB)");
       return;
     }
     setError("");
@@ -67,7 +71,7 @@ export default function ImportExportCard({ accountCount, onReload }) {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || "Import gagal");
       setResult(body);
-      if (body.imported) setData("");
+      if (body.imported || body.sessions) setData("");
       await onReload();
     } catch (err) {
       setError(String(err.message || err));
@@ -77,16 +81,32 @@ export default function ImportExportCard({ accountCount, onReload }) {
   }
 
   return (
-    <Card title="Export / Import akun" subtitle="Nama akun + API key, untuk backup atau pindah ke 9router lain">
+    <Card title="Export / Import akun" subtitle="Nama, API key, dan sesi login, untuk backup atau pindah ke 9router lain">
       <div className="space-y-5">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" icon="download" disabled={!accountCount} onClick={() => setExportFormat("json")}>
-            Export JSON
-          </Button>
-          <Button variant="outline" size="sm" icon="description" disabled={!accountCount} onClick={() => setExportFormat("txt")}>
-            Export TXT (name|apiKey)
-          </Button>
-          <span className="text-xs text-text-muted">{accountCount} akun</span>
+        <div className="space-y-3">
+          <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm text-text-main">
+            <input
+              type="checkbox"
+              className="size-4 shrink-0 accent-brand-500"
+              checked={withSession}
+              onChange={(e) => setWithSession(e.target.checked)}
+            />
+            Sertakan sesi login (cookies dan localStorage)
+          </label>
+          <p className="text-xs text-text-muted">
+            Dengan sesi, akun hasil import langsung terbuka dalam keadaan login saat tombol Akses diklik. Tanpa sesi, file jauh lebih kecil
+            tetapi setiap akun perlu login Google sekali lagi. Cookie Chrome terikat ke mesin asal, jadi setelah pindah mesin biasanya perlu
+            login ulang sekali; sesi tetap utuh kalau di-import ke 9router di mesin yang sama.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" icon="download" disabled={!accountCount} onClick={() => setExportFormat("json")}>
+              Export JSON
+            </Button>
+            <Button variant="outline" size="sm" icon="description" disabled={!accountCount} onClick={() => setExportFormat("txt")}>
+              Export TXT (name|apiKey)
+            </Button>
+            <span className="text-xs text-text-muted">{accountCount} akun</span>
+          </div>
         </div>
 
         <form onSubmit={runImport} className="space-y-3">
@@ -108,8 +128,9 @@ export default function ImportExportCard({ accountCount, onReload }) {
               autoComplete="off"
             />
             <p className="text-xs text-text-muted">
-              Satu akun per baris: <span className="font-mono">nama|apiKey</span> (pemisah | , ; atau tab), atau API key saja. File JSON hasil export juga
-              bisa. Setiap key dicek ke ElevenLabs dulu; key yang sudah terdaftar dilewati.
+              Satu akun per baris: <span className="font-mono">nama|apiKey</span> (pemisah | , ; atau tab), atau API key saja. File JSON hasil
+              export juga bisa. Akun yang sudah ada tidak diduplikasi: kalau emailnya cocok tetapi sesi loginnya belum ada, hanya sesi yang
+              dipasang. Setiap key baru dicek ke ElevenLabs dulu.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -129,7 +150,7 @@ export default function ImportExportCard({ accountCount, onReload }) {
         {result ? (
           <div className="space-y-2">
             <p className="text-sm text-text-main">
-              {result.imported} masuk · {result.skipped} dilewati · {result.failed} gagal
+              {result.imported} masuk · {result.sessions || 0} sesi dipasang · {result.skipped} dilewati · {result.failed} gagal
             </p>
             <ul className="max-h-60 space-y-1 overflow-y-auto text-xs">
               {result.results.map((r, i) => (
@@ -152,7 +173,11 @@ export default function ImportExportCard({ accountCount, onReload }) {
         onClose={() => setExportFormat(null)}
         onConfirm={() => download(exportFormat)}
         title="Export API key?"
-        message="File berisi API key ElevenLabs dalam bentuk teks biasa. Siapa pun yang memegang file ini bisa memakai credit akun Anda. Simpan di tempat aman dan jangan diunggah ke repo atau chat."
+        message={
+          exportFormat === "json" && withSession
+            ? "File berisi API key ElevenLabs dalam teks biasa, ditambah sesi login tiap akun. Siapa pun yang memegang file ini bisa memakai credit akun dan masuk ke dashboard ElevenLabs sebagai akun tersebut. Simpan di tempat aman dan jangan diunggah ke repo atau chat."
+            : "File berisi API key ElevenLabs dalam bentuk teks biasa. Siapa pun yang memegang file ini bisa memakai credit akun Anda. Simpan di tempat aman dan jangan diunggah ke repo atau chat."
+        }
         confirmText="Download"
         cancelText="Batal"
         variant="primary"

@@ -38,11 +38,17 @@ export async function POST(request) {
     const id = String(body.id || "").trim();
 
     if (action === "add") {
-      const res = await addElevenAccount({ name: body.name, apiKey: body.apiKey, setActive: body.setActive !== false });
+      const res = await addElevenAccount({
+        name: body.name,
+        apiKey: body.apiKey,
+        email: body.email,
+        setActive: body.setActive !== false,
+      });
       return NextResponse.json({ ok: true, ...res });
     }
     if (action === "import") {
-      return NextResponse.json({ ok: true, ...(await importElevenAccounts(body.data)) });
+      const res = await importElevenAccounts(body.data, { restoreSessions: body.restoreSessions !== false });
+      return NextResponse.json({ ok: true, ...res });
     }
     if (action === "refresh_all") {
       return NextResponse.json({ ok: true, results: await refreshAllElevenCredits() });

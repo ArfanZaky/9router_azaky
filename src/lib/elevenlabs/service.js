@@ -27,6 +27,8 @@ import {
   getLatestElevenCreditSnapshot,
   deleteElevenCreditSnapshots,
 } from "@/lib/db/repos/elevenlabsRepo.js";
+import { accountProfile, profileHasSession, profileSlug } from "./profiles.js";
+import { readProfileSession, writeProfileSession } from "./session.js";
 
 export const PROVIDER_ID = "elevenlabs";
 const API_BASE = "https://api.elevenlabs.io";
@@ -410,6 +412,7 @@ export async function listElevenAccounts() {
     list.map(async (c) => ({
       id: c.id,
       name: c.name || "ElevenLabs",
+      email: c.email || null,
       keyPreview: maskKey(c.apiKey),
       enabled: c.isActive,
       priority: c.priority ?? null,
@@ -477,9 +480,10 @@ export async function refreshAllElevenCredits() {
   return results;
 }
 
-export async function addElevenAccount({ name, apiKey, setActive = true }) {
+export async function addElevenAccount({ name, apiKey, email, setActive = true }) {
   const key = String(apiKey || "").trim();
   const label = String(name || "").trim().slice(0, 60);
+  const mail = String(email || "").trim().toLowerCase().slice(0, 160);
   if (!label) throw new ElevenRequestError("Nama akun wajib diisi");
   if (!/^[A-Za-z0-9_\-]{20,200}$/.test(key)) throw new ElevenRequestError("Format API key tidak valid");
 
@@ -501,6 +505,7 @@ export async function addElevenAccount({ name, apiKey, setActive = true }) {
       provider: PROVIDER_ID,
       authType: "apikey",
       name: label,
+      email: mail || undefined,
       apiKey: key,
       testStatus: "active",
       allowOverwrite: false,
@@ -827,10 +832,26 @@ export async function deleteElevenJobWithAudio(jobId) {
 
 // ─── Export / import ─────────────────────────────────────────────────────
 
-/** Plain API keys: only for the authenticated export route, never for list views. */
-export async function exportElevenAccounts() {
+/**
+ * Plain API keys: only for the authenticated export route, never for list views.
+ * withSession also carries the Chrome login bundle, so a second 9router opens the
+ * account already signed in instead of asking for a fresh Google sign-in.
+ */
+export async function exportElevenAccounts({ withSession = false } = {}) {
   const list = await allConnections();
-  return list.map((c) => ({ name: c.name || "ElevenLabs", apiKey: c.apiKey, enabled: c.isActive }));
+  return list.map((c) => {
+    const profile = accountProfile(c.name);
+    const row = {
+      name: c.name || "ElevenLabs",
+      email: c.email || null,
+      apiKey: c.apiKey,
+      enabled: c.isActive,
+      profile,
+      hasSession: profileHasSession(profile),
+    };
+    if (withSession) row.session = readProfileSession(profile);
+    return row;
+  });
 }
 
 /**
@@ -838,7 +859,15 @@ export async function exportElevenAccounts() {
  * `name|apiKey`, `name,apiKey`, `name<TAB>apiKey` or a bare `apiKey`.
  */
 export function parseElevenImport(input) {
-  if (Array.isArray(input)) return input.map((a) => ({ name: a?.name, apiKey: a?.apiKey ?? a?.api_key ?? a?.key, enabled: a?.enabled }));
+  if (Array.isArray(input)) {
+    return input.map((a) => ({
+      name: a?.name,
+      email: a?.email,
+      apiKey: a?.apiKey ?? a?.api_key ?? a?.key,
+      enabled: a?.enabled,
+      session: a?.session,
+    }));
+  }
   const text = String(input || "").trim();
   if (!text) return [];
   if (text.startsWith("[") || text.startsWith("{")) {
@@ -861,8 +890,8 @@ export function parseElevenImport(input) {
     });
 }
 
-export async function importElevenAccounts(input) {
-  const items = parseElevenImport(input).slice(0, 200);
+export async function importElevenAccounts(input, { restoreSessions = true } = {}) {
+  const items = parseElevenImport(input).slice(0, 500);
   if (!items.length) throw new ElevenRequestError("Tidak ada akun yang bisa dibaca dari data import");
   const existing = await allConnections();
   const knownKeys = new Set(existing.map((c) => c.apiKey));
@@ -871,9 +900,44 @@ export async function importElevenAccounts(input) {
 
   for (const [i, item] of items.entries()) {
     const apiKey = String(item.apiKey || "").trim();
-    let name = String(item.name || "").trim().slice(0, 60) || `eleven_${maskKey(apiKey).slice(-4) || i + 1}`;
+    const email = String(item.email || "").trim().toLowerCase().slice(0, 160);
+    const session = restoreSessions && Array.isArray(item.session?.files) && item.session.files.length ? item.session : null;
+    let name =
+      String(item.name || "").trim().slice(0, 60) ||
+      (email ? profileSlug(email.split("@")[0]) : "") ||
+      `eleven_${maskKey(apiKey).slice(-4) || i + 1}`;
+
+    // Same account already here? Email is the SSO identity, so it wins; the key and
+    // then the name are the fallbacks for rows saved before email was recorded.
+    const match =
+      (email && existing.find((c) => String(c.email || "").toLowerCase() === email)) ||
+      (apiKey && existing.find((c) => c.apiKey === apiKey)) ||
+      (name && existing.find((c) => c.name === name)) ||
+      null;
+
+    if (match) {
+      // Never touch the stored key or an existing login: only fill the gaps.
+      if (email && !match.email) await updateProviderConnection(match.id, { email }).catch(() => {});
+      const profile = accountProfile(match.name);
+      if (profileHasSession(profile)) {
+        results.push({ name: match.name, keyPreview: maskKey(match.apiKey), status: "skipped", message: "akun dan sesi login sudah ada" });
+        continue;
+      }
+      if (!session) {
+        results.push({ name: match.name, keyPreview: maskKey(match.apiKey), status: "skipped", message: "akun sudah ada, file tidak membawa sesi login" });
+        continue;
+      }
+      const written = writeProfileSession(profile, session);
+      results.push(
+        written
+          ? { name: match.name, keyPreview: maskKey(match.apiKey), status: "session", message: `sesi login ditambahkan (${written} file), akun tidak diduplikasi` }
+          : { name: match.name, keyPreview: maskKey(match.apiKey), status: "failed", message: "isi sesi login tidak valid" }
+      );
+      continue;
+    }
+
     if (!apiKey) {
-      results.push({ name, status: "invalid", message: "API key kosong" });
+      results.push({ name, status: "invalid", message: "API key kosong dan akun tidak ditemukan" });
       continue;
     }
     if (knownKeys.has(apiKey)) {
@@ -882,22 +946,22 @@ export async function importElevenAccounts(input) {
     }
     for (let n = 2; usedNames.has(name); n += 1) name = `${String(item.name || "eleven").slice(0, 55)}-${n}`;
     try {
-      const res = await addElevenAccount({ name, apiKey, setActive: false });
+      const res = await addElevenAccount({ name, apiKey, email, setActive: false });
       if (item.enabled === false) await updateProviderConnection(res.id, { isActive: false });
       knownKeys.add(apiKey);
       usedNames.add(res.name);
-      results.push({
-        name: res.name,
-        keyPreview: maskKey(apiKey),
-        status: "imported",
-        message: res.creditCheck === "missing_user_read" ? "tersimpan, tanpa permission user_read" : "tersimpan",
-      });
+      existing.push({ id: res.id, name: res.name, email, apiKey });
+      const written = session ? writeProfileSession(accountProfile(res.name), session) : 0;
+      const parts = [res.creditCheck === "missing_user_read" ? "tersimpan, tanpa permission user_read" : "tersimpan"];
+      if (written) parts.push(`sesi login ikut dipasang (${written} file)`);
+      results.push({ name: res.name, keyPreview: maskKey(apiKey), status: "imported", message: parts.join(" · ") });
     } catch (e) {
       results.push({ name, keyPreview: maskKey(apiKey), status: "failed", message: String(e?.message || e).slice(0, 200) });
     }
   }
   return {
     imported: results.filter((r) => r.status === "imported").length,
+    sessions: results.filter((r) => r.status === "session").length,
     skipped: results.filter((r) => r.status === "skipped").length,
     failed: results.filter((r) => r.status === "failed" || r.status === "invalid").length,
     results,
