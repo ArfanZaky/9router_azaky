@@ -26,6 +26,8 @@ export default function SegmentedControl({
       {options.map((option) => (
         <button
           key={option.value}
+          type="button"
+          aria-pressed={value === option.value}
           onClick={() => onChange(option.value)}
           className={cn(
             "shrink-0 px-4 rounded-[8px] font-medium transition-all",

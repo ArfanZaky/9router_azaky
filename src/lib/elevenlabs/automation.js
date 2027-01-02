@@ -12,11 +12,12 @@ import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { v4 as uuidv4 } from "uuid";
-import { DATA_DIR } from "@/lib/dataDir";
-import { addElevenAccount, maskKey } from "./service.js";
+import { getElevenAccountBrief, addElevenAccount, maskKey } from "./service.js";
+import { prepareChromeProxy, PROXY_MODES } from "./automationProxy.js";
+import { PROFILES_DIR, profileDir, profileHasSession, profileSlug } from "./profiles.js";
 
-const PROFILES_DIR = path.join(DATA_DIR, "elevenlabs", "profiles");
 const SIGN_IN_URL = "https://elevenlabs.io/app/sign-in";
+const APP_URL = "https://elevenlabs.io/app";
 const API_KEYS_URL = "https://elevenlabs.io/app/developers/api-keys";
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 const KEY_TIMEOUT_MS = 8 * 60 * 1000;
@@ -33,17 +34,10 @@ export class AutomationError extends Error {
   }
 }
 
-function slug(value) {
-  return String(value || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
-}
 
 function publicJob(job) {
   if (!job) return null;
-  const { secret, password, child, browser, ...rest } = job;
+  const { secret, password, child, browser, relay, ...rest } = job;
   const queueIndex = store.queue.indexOf(job.id);
   return { ...rest, hasPassword: Boolean(password), queuePosition: queueIndex >= 0 ? queueIndex + 1 : null };
 }
@@ -283,52 +277,88 @@ async function stepGoogleSignIn(job, googlePage, state) {
 
 async function signIn(job, context, page) {
   setStatus(job, "signing_in", "Membuka halaman sign-in ElevenLabs");
-  await page.goto(SIGN_IN_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
-  await sleep(3000);
-  if (isElevenApp(page.url())) {
-    log(job, "Profil ini sudah login ke ElevenLabs");
-    return page;
-  }
+  let authBlockReason = "";
+  const onAuthResponse = async (res) => {
+    try {
+      if (res.status() < 400 || !/identitytoolkit\.googleapis\.com/i.test(res.url())) return;
+      const body = await res.json().catch(() => null);
+      const rawMsg = body?.error?.message || "";
+      const innerMatch = rawMsg.match(/"message"\s*:\s*"([^"]+)"/);
+      if (innerMatch?.[1]) {
+        authBlockReason = innerMatch[1];
+      } else if (rawMsg) {
+        authBlockReason = rawMsg.slice(0, 240);
+      }
+    } catch {}
+  };
+  context.on("response", onAuthResponse);
 
   try {
-    await clickByText(page, /sign in with google/i, { timeout: 15000 });
-    log(job, "Tombol 'Sign in with Google' diklik");
-  } catch (e) {
-    log(job, `Tidak bisa klik tombol Google otomatis (${e.message.split("\n")[0]}). Klik manual di jendela Chrome.`);
-  }
-
-  setStatus(
-    job,
-    "waiting_login",
-    job.password
-      ? "Mengisi login Google otomatis di jendela Chrome (selesaikan 2FA/captcha jika diminta). Menunggu maksimal 10 menit."
-      : "Mengisi email Google otomatis; selesaikan login di jendela Chrome (password / 2FA). Menunggu maksimal 10 menit."
-  );
-  const googleState = {
-    lastEmailAt: 0,
-    lastPasswordAt: 0,
-    lastChooserAt: 0,
-    lastUseAnotherAt: 0,
-    lastConsentAt: 0,
-  };
-  const until = Date.now() + LOGIN_TIMEOUT_MS;
-  while (Date.now() < until) {
-    checkCancelled(job);
-    const pages = context.pages();
-    const appPage = pages.find((p) => isElevenApp(p.url()));
-    if (appPage) {
-      log(job, "Login ElevenLabs berhasil");
-      return appPage;
+    await page.goto(SIGN_IN_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await sleep(3000);
+    if (isElevenApp(page.url())) {
+      log(job, "Profil ini sudah login ke ElevenLabs");
+      return page;
     }
-    if (!pages.length) throw new AutomationError("Jendela Chrome ditutup sebelum login selesai");
 
-    const googlePage = pages.find((p) => /accounts\.google\.com/i.test(p.url()));
-    if (googlePage) {
-      await stepGoogleSignIn(job, googlePage, googleState);
+    try {
+      await clickByText(page, /sign in with google/i, { timeout: 15000 });
+      log(job, "Tombol 'Sign in with Google' diklik");
+    } catch (e) {
+      log(job, `Tidak bisa klik tombol Google otomatis (${e.message.split("\n")[0]}). Klik manual di jendela Chrome.`);
     }
-    await sleep(1200);
+
+    setStatus(
+      job,
+      "waiting_login",
+      job.password
+        ? "Mengisi login Google otomatis di jendela Chrome (selesaikan 2FA/captcha jika diminta). Menunggu maksimal 10 menit."
+        : "Mengisi email Google otomatis; selesaikan login di jendela Chrome (password / 2FA). Menunggu maksimal 10 menit."
+    );
+    const googleState = {
+      lastEmailAt: 0,
+      lastPasswordAt: 0,
+      lastChooserAt: 0,
+      lastUseAnotherAt: 0,
+      lastConsentAt: 0,
+    };
+    const until = Date.now() + LOGIN_TIMEOUT_MS;
+    while (Date.now() < until) {
+      checkCancelled(job);
+      if (authBlockReason) {
+        throw new AutomationError(`Login ditolak ElevenLabs: ${authBlockReason}`);
+      }
+      const pages = context.pages();
+      const appPage = pages.find((p) => isElevenApp(p.url()));
+      if (appPage) {
+        log(job, "Login ElevenLabs berhasil");
+        return appPage;
+      }
+      if (!pages.length) throw new AutomationError("Jendela Chrome ditutup sebelum login selesai");
+
+      const googlePage = pages.find((p) => /accounts\.google\.com/i.test(p.url()));
+      if (googlePage) {
+        await stepGoogleSignIn(job, googlePage, googleState);
+      } else if (googleState.lastPasswordAt > 0 && Date.now() - googleState.lastPasswordAt > 5000) {
+        const signInDenied = await page
+          .locator("text=/unable to sign in|disposable email/i")
+          .first()
+          .isVisible()
+          .catch(() => false);
+        if (signInDenied) {
+          throw new AutomationError(
+            authBlockReason
+              ? `Login ditolak ElevenLabs: ${authBlockReason}`
+              : "Login ditolak ElevenLabs (Unable to sign in - domain email kemungkinan diblokir sebagai disposable email)"
+          );
+        }
+      }
+      await sleep(1200);
+    }
+    throw new AutomationError("Waktu tunggu login habis (10 menit)");
+  } finally {
+    context.off("response", onAuthResponse);
   }
-  throw new AutomationError("Waktu tunggu login habis (10 menit)");
 }
 
 async function stepOnboarding(job, page) {
@@ -541,25 +571,34 @@ async function runJob(job) {
   const chrome = findChrome();
   if (!chrome) throw new AutomationError("Google Chrome tidak ditemukan. Set env ELEVENLABS_CHROME_PATH ke chrome.exe.");
 
-  const profileDir = path.join(PROFILES_DIR, job.profile);
-  fs.mkdirSync(profileDir, { recursive: true });
+  const dir = profileDir(job.profile);
+  fs.mkdirSync(dir, { recursive: true });
   const port = await freePort();
+
+  const proxy = await prepareChromeProxy(job.proxyMode);
+  job.relay = proxy.relay;
+  if (proxy.server) log(job, `Proxy ${proxy.modeLabel} aktif: ${proxy.label}`);
+
   log(job, `Menjalankan Chrome (profil '${job.profile}')`);
   job.child = spawn(
     chrome,
     [
-      `--user-data-dir=${profileDir}`,
+      `--user-data-dir=${dir}`,
       `--remote-debugging-port=${port}`,
       "--remote-debugging-address=127.0.0.1",
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-features=WebAuthenticationConditionalUI",
+      ...(proxy.server ? [`--proxy-server=${proxy.server}`] : []),
       "about:blank",
     ],
     { stdio: "ignore", windowsHide: false }
   );
   job.child.on("exit", () => {
     job.child = null;
+    // ponytail: relay lives as long as Chrome, so "keep browser open" keeps its proxy.
+    job.relay?.close();
+    job.relay = null;
   });
 
   await waitForCdp(port);
@@ -604,6 +643,10 @@ async function cleanup(job) {
     await job.browser?.close();
   } catch {}
   job.browser = null;
+  try {
+    job.relay?.close();
+  } catch {}
+  job.relay = null;
   if (job.child && !job.child.killed) {
     try {
       job.child.kill();
@@ -643,7 +686,7 @@ export function parseAccountLine(rawLine, index, fallbackPrefix = "eleven") {
     // email@gmail.com|password
     email = parts[0];
     password = parts.slice(1).join("|");
-    name = slug(email.split("@")[0]) || `${fallbackPrefix}-${index + 1}`;
+    name = profileSlug(email.split("@")[0]) || `${fallbackPrefix}-${index + 1}`;
   } else if (parts.length >= 2) {
     // nama_profil|email@gmail.com
     name = parts[0];
@@ -651,7 +694,7 @@ export function parseAccountLine(rawLine, index, fallbackPrefix = "eleven") {
   } else if (parts[0]?.includes("@")) {
     // email@gmail.com
     email = parts[0];
-    name = slug(email.split("@")[0]) || `${fallbackPrefix}-${index + 1}`;
+    name = profileSlug(email.split("@")[0]) || `${fallbackPrefix}-${index + 1}`;
   } else {
     // nama_profil saja
     name = parts[0] || "";
@@ -666,16 +709,17 @@ export function parseAccountLine(rawLine, index, fallbackPrefix = "eleven") {
   return { accountName, email: mail || null, password: password || null };
 }
 
-function createJobRecord({ accountName, email, password, setActive, keepBrowserOpen }) {
+function createJobRecord({ accountName, email, password, setActive, keepBrowserOpen, proxyMode }) {
   return {
     id: uuidv4(),
     accountName,
     email: email || null,
     password: password || null,
-    profile: slug(accountName) || "default",
+    profile: profileSlug(accountName) || "default",
     keyName: `9router-${new Date().toISOString().slice(0, 10)}`,
     setActive: Boolean(setActive),
     keepBrowserOpen: Boolean(keepBrowserOpen),
+    proxyMode: PROXY_MODES.includes(proxyMode) ? proxyMode : "none",
     status: "queued",
     steps: [{ at: new Date().toISOString(), message: "Menunggu giliran di antrean login" }],
     result: null,
@@ -727,7 +771,7 @@ function pumpQueue() {
   }
 }
 
-export function startElevenAutomation({ name, email, password, accounts, setActive = true, keepBrowserOpen = false } = {}) {
+export function startElevenAutomation({ name, email, password, accounts, setActive = true, keepBrowserOpen = false, proxyMode = "none" } = {}) {
   store.queue ??= [];
   let items = [];
 
@@ -763,6 +807,7 @@ export function startElevenAutomation({ name, email, password, accounts, setActi
       // Jika tambah banyak sekaligus, jadikan aktif pada akun terakhir (atau sesuai flag jika 1 akun)
       setActive: Boolean(setActive) && (items.length === 1 || idx === items.length - 1),
       keepBrowserOpen,
+      proxyMode,
     });
     store.jobs.set(job.id, job);
     store.queue.push(job.id);

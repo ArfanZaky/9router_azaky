@@ -5,6 +5,7 @@ import { Badge, Button, Card, SegmentedControl, Select } from "@/shared/componen
 import GeneratePanel from "./GeneratePanel";
 import HistoryPanel from "./HistoryPanel";
 import AccountsPanel from "./AccountsPanel";
+import AccessCard from "./AccessCard";
 import ConfigPanel from "./ConfigPanel";
 import ApiPanel from "./ApiPanel";
 import { formatNumber, formatReset } from "./format";
@@ -212,7 +213,12 @@ export default function ElevenLabsPageClient() {
         />
       ) : null}
       {tab === "history" ? <HistoryPanel jobs={jobs} onReload={load} onReuse={reuse} /> : null}
-      {tab === "accounts" ? <AccountsPanel accountsData={accounts} onReload={load} /> : null}
+      {tab === "accounts" ? (
+        <div className="space-y-4">
+          <AccessCard accounts={list} onReload={load} />
+          <AccountsPanel accountsData={accounts} onReload={load} />
+        </div>
+      ) : null}
       {tab === "config" && configData?.config ? (
         <ConfigPanel key={JSON.stringify(configData.config)} configData={configData} models={models} onReload={load} />
       ) : null}

@@ -10,6 +10,8 @@ import {
   importElevenAccounts,
   moveElevenAccount,
 } from "@/lib/elevenlabs/service";
+import { getProviderConnectionById } from "@/lib/db/repos/connectionsRepo";
+import { accountProfile, openAccountBrowser, profileHasSession } from "@/lib/elevenlabs/profiles";
 import { errorResponse } from "../_errors";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +19,13 @@ export const dynamic = "force-dynamic";
 /** Accounts with masked keys only — the raw API key never leaves the server. */
 export async function GET() {
   try {
-    return NextResponse.json(await listElevenAccounts());
+    const data = await listElevenAccounts();
+    // Which Chrome profile backs this account, and whether it already holds a login.
+    const accounts = data.accounts.map((a) => {
+      const profile = accountProfile(a.name);
+      return { ...a, profile, hasSession: profileHasSession(profile) };
+    });
+    return NextResponse.json({ ...data, accounts });
   } catch (error) {
     return errorResponse(error);
   }
@@ -68,6 +76,12 @@ export async function POST(request) {
     }
     if (action === "refresh_credits") {
       return NextResponse.json({ ok: true, snapshot: await refreshElevenCredits(id) });
+    }
+    if (action === "open_browser") {
+      const conn = await getProviderConnectionById(id);
+      if (!conn) return NextResponse.json({ error: "Akun tidak ditemukan" }, { status: 404 });
+      const opened = openAccountBrowser(accountProfile(conn.name));
+      return NextResponse.json({ ok: true, ...opened });
     }
     if (action === "move") {
       await moveElevenAccount(id, body.direction === "up" ? "up" : "down");

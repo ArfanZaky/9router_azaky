@@ -31,6 +31,7 @@ export async function POST(request) {
         accounts: body.accounts,
         setActive: body.setActive !== false,
         keepBrowserOpen: Boolean(body.keepBrowserOpen),
+        proxyMode: body.proxyMode,
       });
       return NextResponse.json({ job: jobs[0] || null, jobs }, { status: 202 });
     }

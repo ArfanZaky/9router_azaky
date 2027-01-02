@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Card, Input, Select, Toggle } from "@/shared/components";
 import { formatNumber } from "./format";
+import VoicePicker from "./VoicePicker";
 
 const SLIDERS = [
   { key: "stability", label: "Stability", min: 0, max: 1, step: 0.05, hint: "Rendah = lebih ekspresif, tinggi = lebih stabil" },
@@ -63,7 +64,8 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
   const hasPrefillSettings = prefill?.settings && Object.keys(prefill.settings).length > 0;
   const [text, setText] = useState(prefill?.text || "");
   const [modelState, setModel] = useState(prefill?.model || "");
-  const [voiceIdState, setVoiceId] = useState(prefill?.voiceId || "");
+  // null = "belum dipilih" so switching voice list can clear the choice and fall back to config.
+  const [voiceIdState, setVoiceId] = useState(prefill?.voiceId ?? null);
   const [formatState, setOutputFormat] = useState(prefill?.outputFormat || "");
   const [accountId, setAccountId] = useState("");
   const [settingsState, setVoiceSettings] = useState(hasPrefillSettings ? prefill.settings : null);
@@ -71,6 +73,7 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
   const [seed, setSeed] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [voiceFilter, setVoiceFilter] = useState("");
+  const [voiceSource, setVoiceSource] = useState("account");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -78,7 +81,7 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
   const previewRef = useRef(null);
 
   const model = modelState || config?.defaultModel || "";
-  const voiceId = voiceIdState || config?.defaultVoiceId || "";
+  const voiceId = voiceIdState ?? config?.defaultVoiceId ?? "";
   const outputFormat = formatState || config?.defaultOutputFormat || "";
   const voiceSettings = settingsState || config?.voiceSettings || null;
   const languageUi = languageState ?? toUi(config?.defaultLanguageCode ?? "id");
@@ -87,31 +90,55 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
   const voiceAccount = accountId || activeAccount?.id || "";
   const acct = encodeURIComponent(voiceAccount);
   const current = useVoices(voiceAccount ? `/api/elevenlabs/voices?accountId=${acct}` : "");
-  const voices = current.voices;
+  // The library is filtered by the Bahasa picker; "auto" has no code, so fall back to Indonesian.
+  const libraryLanguage = language || "id";
+  const library = useVoices(
+    voiceSource === "library" && voiceAccount
+      ? `/api/elevenlabs/voices?source=library&accountId=${acct}&language=${encodeURIComponent(libraryLanguage)}`
+      : ""
+  );
+
+  const accountVoices = current.voices;
+  const libraryVoices = library.voices;
+  const listState = voiceSource === "library" ? library : current;
+  const listVoices = listState.voices;
 
   const spec = useMemo(() => models.find((m) => m.id === model) || null, [models, model]);
   const chars = text.trim().length;
   const estimate = spec ? Math.ceil(chars * spec.costMultiplier) : chars;
   const tooLong = spec ? chars > spec.maxChars : false;
-  const voice = voices.find((v) => v.id === voiceId) || null;
+  const voice = accountVoices.find((v) => v.id === voiceId) || libraryVoices.find((v) => v.id === voiceId) || null;
+  const inAccount = accountVoices.some((v) => v.id === voiceId);
+  // A voice already in "My Voices" needs no owner id; sending one makes free accounts skip the request.
+  const libraryOwnerId = inAccount ? "" : libraryVoices.find((v) => v.id === voiceId)?.publicOwnerId || "";
+  const selectedAccount = accountId ? accounts.find((a) => a.id === accountId) : activeAccount;
+  const libraryBlocked =
+    voiceSource === "library" && !inAccount && String(selectedAccount?.credits?.tier || "").toLowerCase() === "free";
 
   const voiceOptions = useMemo(() => {
     const q = voiceFilter.trim().toLowerCase();
     const filtered = q
-      ? voices.filter((v) => `${v.name} ${v.gender} ${v.accent} ${v.locale || v.language} ${v.description}`.toLowerCase().includes(q))
-      : voices;
+      ? listVoices.filter((v) => `${v.name} ${v.gender} ${v.accent} ${v.locale || v.language} ${v.description}`.toLowerCase().includes(q))
+      : listVoices;
     const opts = filtered.map((v) => ({ value: v.id, label: voiceLabel(v) }));
     // Keep the current choice selectable even when it is in the other list or filtered out.
     if (voiceId && !opts.some((o) => o.value === voiceId)) {
       opts.unshift({ value: voiceId, label: voice ? voiceLabel(voice) : `Voice ID ${voiceId}` });
     }
     return opts;
-  }, [voices, voiceFilter, voiceId, voice]);
+  }, [listVoices, voiceFilter, voiceId, voice]);
 
   function playPreview() {
     if (!voice?.previewUrl || !previewRef.current) return;
     previewRef.current.src = voice.previewUrl;
     previewRef.current.play().catch(() => {});
+  }
+
+  /** Switching lists drops a selection the new list cannot serve, so the picker never lies about its source. */
+  function changeSource(next) {
+    setVoiceSource(next);
+    const target = next === "library" ? libraryVoices : accountVoices;
+    if (voiceId && !target.some((v) => v.id === voiceId)) setVoiceId("");
   }
 
   async function submit(event) {
@@ -132,6 +159,7 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
           outputFormat,
           voiceSettings,
           ...(accountId ? { accountId } : {}),
+          ...(libraryOwnerId ? { libraryOwnerId } : {}),
           ...(seed.trim() ? { seed: Number(seed) } : {}),
         }),
       });
@@ -223,44 +251,35 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
             />
           </div>
 
-          <div className="space-y-3 rounded-[10px] border border-border-subtle bg-surface-2 p-3">
-            <Input
-              value={voiceFilter}
-              onChange={(e) => setVoiceFilter(e.target.value)}
-              placeholder="Cari nama, gender, aksen…"
-              icon="search"
-              aria-label="Cari voice"
-            />
-
-            <p className="text-xs text-text-muted">
-              Voice akun bersifat multibahasa. Dengan model v3/v4{language ? ` dan Bahasa = ${langLabel(language)}` : ""}, voice ini membacakan teks dalam
-              bahasa tersebut.
-            </p>
-
-            <div className="flex flex-wrap items-end gap-3">
-              <Select
-                className="min-w-0 flex-1 basis-64"
-                label={`Voice akun${current.loading ? " (memuat…)" : voices.length ? ` (${voiceOptions.length}/${voices.length})` : ""}`}
-                value={voiceId}
-                onChange={(e) => setVoiceId(e.target.value)}
-                options={voiceOptions}
-                placeholder="Pilih voice"
-              />
-              <Button type="button" variant="outline" size="sm" icon="play_arrow" disabled={!voice?.previewUrl} onClick={playPreview}>
-                Preview
-              </Button>
-            </div>
-            {voice ? (
-              <p className="text-xs text-text-muted">
-                {["Voice akun", voice.locale || voice.language, voice.category, voice.description]
-                  .filter(Boolean)
-                  .join(" · ")}{" "}
-                · <span className="font-mono">{voice.id}</span>
-              </p>
-            ) : null}
-            {current.error ? <p className="text-xs text-red-500">{current.error}</p> : null}
-            <audio ref={previewRef} className="hidden" />
-          </div>
+          <VoicePicker
+            source={voiceSource}
+            onSourceChange={changeSource}
+            filter={voiceFilter}
+            onFilterChange={setVoiceFilter}
+            list={listVoices}
+            listLabel={
+              voiceSource === "library" ? `${libraryVoices.length} voice komunitas · ${langLabel(libraryLanguage)}` : `${accountVoices.length} voice di akun`
+            }
+            loading={listState.loading}
+            error={listState.error}
+            voice={voice}
+            voiceId={voiceId}
+            onVoiceChange={setVoiceId}
+            options={voiceOptions}
+            inAccount={inAccount}
+            onPreview={playPreview}
+            previewRef={previewRef}
+            hint={
+              voiceSource === "library"
+                ? `Voice Library dipakai dengan model apa pun dan otomatis ditambahkan ke akun saat generate. Daftar mengikuti Bahasa = ${langLabel(libraryLanguage)}.`
+                : `Voice akun bersifat multibahasa. Dengan model v3/v4${language ? ` dan Bahasa = ${langLabel(language)}` : ""}, voice ini membacakan teks dalam bahasa tersebut.`
+            }
+            warning={
+              libraryBlocked
+                ? `Akun ${selectedAccount?.name || "ini"} masih paket free. ElevenLabs menolak voice Voice Library lewat API (402 paid_plan_required), jadi generate akan gagal. Pilih voice akun atau upgrade paket.`
+                : ""
+            }
+          />
 
           <div>
             <Button type="button" variant="ghost" size="sm" icon={showAdvanced ? "expand_less" : "expand_more"} onClick={() => setShowAdvanced((v) => !v)}>
@@ -316,7 +335,7 @@ export default function GeneratePanel({ models, config, outputFormats, accounts,
       {result ? (
         <Card
           title="Hasil terakhir"
-          subtitle={`${result.voiceName || result.voiceId} · ${result.model} · ${formatNumber(result.characterCost)} credits · ${result.latencyMs ?? "—"} ms · ${result.accountName || ""}`}
+          subtitle={`${result.voiceName || result.voiceId} Â· ${result.model} Â· ${formatNumber(result.characterCost)} credits Â· ${result.latencyMs ?? "â€”"} ms Â· ${result.accountName || ""}`}
         >
           <audio src={`/api/elevenlabs/audio/${result.id}`} controls autoPlay className="w-full" />
           <div className="mt-3 flex justify-end">
